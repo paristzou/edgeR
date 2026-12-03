@@ -1,0 +1,732 @@
+---
+title: "GSE60450 小鼠 RNA-seq：edgeR 與基因集分析"
+subtitle: "由 Word_to_RMarkdown_Practice(2).docx 轉換；結果須由本機 R Knit 產生"
+author: "教學練習"
+date: "`r Sys.Date()`"
+output:
+  github_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    pandoc_args: ["--wrap=none"]
+---
+
+> **執行狀態：未執行。** 本轉換環境沒有 Rscript，因此所有圖、數值與顯著性結果都必須在具備資料、套件及網路的 R 環境中 Knit 後才能確認。
+
+# 使用說明
+
+本報告依原始 Word 的 RNA-seq 程式建立。原文件開頭提到 Control/Treatment 與長條圖，但實際程式是 GSE60450 的 Basal/Luminal × virgin/pregnant/lactating 差異表現、熱圖與基因集分析；**不虛構未提供的 Control/Treatment 資料或長條圖**。
+
+# 研究目的
+
+本練習示範以 **edgeR** 進行小鼠 RNA-seq 計數資料的品質檢查、正規化、差異表現分析與基因集分析。
+
+# 分析流程
+
+1. 讀取 `targets.txt` 樣本資訊與 GEO 計數資料。
+1. 建立群組、DGEList，註解基因符號並過濾低表現基因。
+1. TMM 正規化、MDS/MD、BCV 與 QL dispersion 診斷圖。
+1. QL F-test、glmTreat、topTags 與差異表現摘要表。
+1. 熱圖、複合對比、KEGG、CAMERA、FRY、GO 與 GSEA 圖表。
+1. 輸出摘要表格、CSV 與 R sessionInfo。
+
+# 執行前準備
+
+請把 **`targets.txt`** 放在 `.Rmd` 相同資料夾；原始 Word 沒有附這個檔案。程式需要網路下載 GEO 計數資料、AnnotationHub 註解與基因集資料。原始程式的 MSigDB 舊版 `.rdata` 下載網址也可能失效。
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, warning=TRUE, message=FALSE, fig.width=7, fig.height=5, dpi=110)
+options(stringsAsFactors=FALSE)
+```
+
+```{r dependency-check}
+cran_pkgs <- c("knitr", "rmarkdown", "ggplot2", "dplyr", "gplots", "msigdbr")
+bioc_pkgs <- c("edgeR", "AnnotationDbi", "AnnotationHub", "fgsea")
+missing_cran <- cran_pkgs[!vapply(cran_pkgs, requireNamespace, logical(1), quietly=TRUE)]
+missing_bioc <- bioc_pkgs[!vapply(bioc_pkgs, requireNamespace, logical(1), quietly=TRUE)]
+if (length(missing_cran) || length(missing_bioc)) {
+  stop("缺少套件：", paste(c(missing_cran, missing_bioc), collapse=", "),
+       "。CRAN: install.packages(missing_cran)；Bioconductor: BiocManager::install(missing_bioc)")
+}
+if (!file.exists("targets.txt")) stop("缺少 targets.txt：請提供與 GSE60450 計數矩陣欄位順序一致的樣本資料。")
+```
+
+**套件安裝（只需首次執行；請在 R Console 執行，不會在 Knit 時自動安裝）：**
+```r
+install.packages(c("rmarkdown", "knitr", "ggplot2", "dplyr", "gplots", "msigdbr", "BiocManager"))
+BiocManager::install(c("edgeR", "AnnotationDbi", "AnnotationHub", "fgsea"))
+```
+
+# R 程式碼與圖表
+
+
+## targets
+
+```{r targets}
+targets <- read.delim("targets.txt", stringsAsFactors=FALSE)
+targets
+```
+
+## group
+
+```{r group}
+group <- paste(targets$CellType, targets$Status, sep=".")
+group <- factor(group)
+table(group)
+levels(group)
+```
+
+## checkdownload
+
+```{r checkdownload, echo=TRUE, message=FALSE}
+if( !file.exists("GSE60450_Lactation-GenewiseCounts.txt.gz") ) {
+FileURL <- paste(
+  "https://www.ncbi.nlm.nih.gov/geo/download/?acc=GSE60450",
+  "format=file",
+  "file=GSE60450_Lactation-GenewiseCounts.txt.gz",
+  sep="&")
+download.file(FileURL, "GSE60450_Lactation-GenewiseCounts.txt.gz", mode="wb")
+}
+```
+
+## readcounts
+
+```{r readcounts}
+GenewiseCounts <- read.delim("GSE60450_Lactation-GenewiseCounts.txt.gz",
+                             row.names="EntrezGeneID")
+colnames(GenewiseCounts) <- substring(colnames(GenewiseCounts),1,7)
+dim(GenewiseCounts)
+head(GenewiseCounts)
+```
+
+## DGEList
+
+```{r DGEList, message=FALSE}
+library(edgeR)
+y <- DGEList(GenewiseCounts[,-1], group=group,
+             genes=GenewiseCounts[,1,drop=FALSE])
+stopifnot(ncol(y) == length(group))
+options(digits=3)
+y$samples
+```
+
+## symbols
+
+**注意：** 原始文件用 `tail(names(mm_query), 1)` 取得 OrgDb；這並不保證是最新版本，且 AnnotationHub 需網路。
+```{r symbols}
+library(edgeR)
+library(AnnotationDbi)
+library(AnnotationHub)
+
+# 從 AnnotationHub 取得最新版小鼠 OrgDb 物件
+ah <- AnnotationHub()
+mm_query <- query(ah, c("OrgDb", "Mus musculus"))
+if (length(mm_query) == 0L) stop("AnnotationHub 找不到 Mus musculus OrgDb")
+latest_mm_id <- tail(names(mm_query), 1) # 原始選取邏輯；不保證一定是最新版
+
+# 將載入的 SQLite 物件直接命名為 org.Mm.eg.db，保持下游程式碼一致相容
+org.Mm.eg.db <- ah[[latest_mm_id]]
+###################################
+
+y$genes$Symbol <- mapIds(org.Mm.eg.db, rownames(y),
+                         keytype="ENTREZID", column="SYMBOL")
+head(y$genes)
+dim(y)
+```
+
+## dropNAsymbols
+
+```{r dropNAsymbols}
+y <- y[!is.na(y$genes$Symbol), ]
+dim(y)
+```
+
+## keep
+
+```{r keep}
+keep <- rowSums(cpm(y) > 0.5) >= 2
+table(keep)
+```
+
+## filter
+
+```{r filter}
+y <- y[keep, , keep.lib.sizes=FALSE]
+```
+
+## norm
+
+```{r norm}
+y <- calcNormFactors(y)
+y$samples
+```
+
+## mdsplot
+
+```{r mdsplot, fig.cap="The MDS plot of the data set. Samples are separated by the cell type in the first dimension, and by the mouse status in the second dimension."}
+pch <- c(0,1,2,15,16,17)
+colors <- rep(c("darkgreen", "red", "blue"), 2)
+plotMDS(y, col=colors[group], pch=pch[group])
+legend("topleft", legend=levels(group), pch=pch, col=colors, ncol=2,cex=0.7)
+```
+
+## mdplot1
+
+```{r mdplot1, fig.cap="MD plot of log2-expression in sample 1 versus the average log2-expression across all other samples. Each point represents a gene, and the red line indicates a log-ratio of zero. The majority of points cluster around the red line."}
+plotMD(y, column=1)
+abline(h=0, col="red", lty=2, lwd=2)
+```
+
+## mdplot11
+
+```{r mdplot11, fig.cap="MD plot of log2-expression in sample 11 versus the average log2-expression across all other samples. The plot shows a number of genes that are both highly expressed and highly up-regulated."}
+plotMD(y, column=11)
+abline(h=0, col="red", lty=2, lwd=2)
+```
+
+## design
+
+```{r design}
+design <- model.matrix(~0+group)
+colnames(design) <- levels(group)
+design
+```
+
+## estimateDisp
+
+```{r estimateDisp}
+y <- estimateDisp(y, design, robust=TRUE)
+```
+
+## plotBCV
+
+```{r plotBCV, width="3.8in", fig.cap="Scatterplot of the biological coefficient of variation (BCV) against the average abundance of each gene. The plot shows the square-root estimates of the common, trended and tagwise NB dispersions."}
+plotBCV(y)
+```
+
+## glmQLFit
+
+```{r glmQLFit}
+fit <- glmQLFit(y, design, robust=TRUE)
+head(fit$coefficients)
+save(y, group, design, fit, file="CP3_QLfit.RData") 
+#新的 下次執行就直接跳到此行即可
+#load("CP3_QLfit.RData")
+#library(edgeR)
+```
+
+## QLDisp
+
+```{r QLDisp, out.width="3.8in", fig.cap="A plot of the quarter-root QL dispersion against the average abundance of each gene. Estimates are shown for the raw (before EB moderation), trended and squeezed (after EB moderation) dispersions. Note that the QL dispersions and trend shown here are relative to the NB dispersion trend shown in the BCV plot."}
+plotQLDisp(fit)
+```
+
+## df-prior
+
+```{r df-prior}
+summary(fit$df.prior)
+```
+
+## B-PvsL
+
+```{r B-PvsL}
+B.LvsP <- makeContrasts(B.lactating-B.pregnant, levels=design)
+```
+
+## glmQLFTest
+
+```{r glmQLFTest}
+res <- glmQLFTest(fit, contrast=B.LvsP)
+```
+
+## topTags
+
+```{r topTags}
+topTags(res)
+```
+
+## decideTests
+
+```{r decideTests}
+is.de <- decideTests(res) #改decideTestsDGE
+summary(is.de)
+```
+
+## plotMDfit
+
+```{r plotMDfit, fig.cap="MD plot showing the log-fold change and average abundance of each gene. Significantly up and down DE genes are highlighted in red and blue, respectively."}
+plotMD(res, status=is.de, values=c(1,-1), col=c("red","blue"),
+       legend="topright")
+```
+
+## treat
+
+```{r treat}
+tr <- glmTreat(fit, contrast=B.LvsP, lfc=log2(1.5))
+topTags(tr)
+```
+
+## treatdecideTests
+
+```{r treatdecideTests}
+is.de <- decideTests(tr) #改decideTestsDGE
+summary(is.de)
+```
+
+## plotMDtreat
+
+```{r plotMDtreat, fig.cap="MD plot showing the log-fold change and average abundance of each gene. Genes with fold-changes significantly greater than 1.5 are highlighted."}
+plotMD(tr, status=is.de, values=c(1,-1), col=c("red","blue"),
+       legend="topright")
+```
+
+## cpm
+
+```{r cpm}
+logCPM <- cpm(y, prior.count=2, log=TRUE)
+rownames(logCPM) <- y$genes$Symbol
+colnames(logCPM) <- paste(y$samples$group, seq_len(ncol(logCPM)), sep="-") # 避免固定 1:2 的回收問題
+```
+
+## order
+
+```{r order}
+o <- order(tr$table$PValue)
+logCPM <- logCPM[o[1:30],]
+```
+
+## scale
+
+```{r scale}
+logCPM <- t(scale(t(logCPM)))
+```
+
+## heatmap
+
+```{r heatmap, message=FALSE, fig.width=8, fig.height=10}
+library(gplots)
+col.pan <- colorpanel(100, "blue", "white", "red")
+heatmap.2(logCPM, col=col.pan, Rowv=TRUE, scale="none", 
+    trace="none", dendrogram="both", cexRow=1, cexCol=1.4, density.info="none",
+    margin=c(10,9), lhei=c(2,10), lwid=c(2,6))
+```
+
+## makeContrasts
+
+```{r makeContrasts}
+con <- makeContrasts(
+     L.PvsL = L.pregnant - L.lactating,
+     L.VvsL = L.virgin - L.lactating,
+     L.VvsP = L.virgin - L.pregnant, levels=design)
+```
+
+## anovaQLFtest
+
+```{r anovaQLFtest}
+res <- glmQLFTest(fit, contrast=con)
+topTags(res)
+```
+
+## complicatedContrasts
+
+```{r complicatedContrasts}
+con <- makeContrasts(
+     (L.lactating-L.pregnant)-(B.lactating-B.pregnant), 
+     levels=design)
+```
+
+## complicatedQLTest
+
+```{r complicatedQLTest}
+res <- glmQLFTest(fit, contrast=con)
+topTags(res)
+```
+
+## kegga
+
+```{r kegga}
+keg <- kegga(tr, species="Mm")
+topKEGG(keg, n=15, truncate=34)
+```
+
+## camera
+
+**注意：** 下面依賴歷史 MSigDB `mouse_c2_v5p1.rdata`；來源若失效，後續 CAMERA/FRY 與 barcodeplot 無法繼續，不能當作已驗證成功。
+```{r camera}
+load(url("http://bioinf.wehi.edu.au/software/MSigDB/mouse_c2_v5p1.rdata")) # 舊版遠端檔案可能無法取得
+```
+
+## id2indices-Mm-c2
+
+```{r id2indices-Mm-c2}
+idx <- ids2indices(Mm.c2,id=rownames(y))
+```
+
+## cam-BVvsLV
+
+```{r cam-BVvsLV}
+BvsL.v <- makeContrasts(B.virgin - L.virgin, levels=design)
+cam <- camera(y, idx, design, contrast=BvsL.v, inter.gene.cor=0.01)
+options(digits=2)
+head(cam,14)
+```
+
+## barcode2
+
+```{r barcode2, fig.width=8, fig.height=6.4, out.width="5.4in", out.height="4.3in", fig.cap="Barcode plot showing strong enrichment of mammary stem cell signature in the stem cell vs luminal cell comparison. Red bars show up signature genes, blue bars show down genes. The worms show relative enrichment."}
+res <- glmQLFTest(fit, contrast=BvsL.v)
+barcodeplot(res$table$logFC,
+            index=idx[["LIM_MAMMARY_STEM_CELL_UP"]],
+            index2=idx[["LIM_MAMMARY_STEM_CELL_DN"]],
+            labels=c("B.virgin","L.virgin"),
+            main="LIM_MAMMARY_STEM_CELL",
+            alpha=1)
+```
+
+## info
+
+```{r info}
+sessionInfo()
+```
+
+## camera fry comparison
+
+```{r camera_fry_comparison}
+###
+# ==========================================
+# Same contrast for CAMERA and FRY
+# Basal virgin vs Luminal virgin
+# ==========================================
+
+BvsL.v <- makeContrasts(
+  B.virgin - L.virgin,
+  levels = design
+)
+
+# CAMERA
+cam <- camera(
+  y,
+  index = idx,
+  design = design,
+  contrast = BvsL.v,
+  inter.gene.cor = 0.01
+)
+
+head(cam, 15)
+
+# FRY
+fry_result <- fry(
+  y,
+  index = idx,
+  design = design,
+  contrast = BvsL.v
+)
+
+head(fry_result, 15)
+write.csv(fry_result, file = "fry_BvsL_results.csv", row.names = TRUE)
+
+#                    MSigDB mouse C2
+#                           ↓
+#                          idx
+#                    ┌──────┴──────┐
+#                    ↓             ↓
+#                 CAMERA           FRY
+#                    ↓             ↓
+#             Competitive       Self-contained
+#                 test             test
+#
+#
+#
+#CAMERA 和 FRY 最重要的差別
+#CAMERA 問：
+#這個 pathway 的 genes，是否比「其他 genes」表現出更強的 differential expression？
+#因此是 competitive gene-set test。
+
+#FRY 問：
+#這個 pathway 本身是否有 differential expression 的證據？
+#因此是 self-contained gene-set test。
+
+#所以同一個 pathway 有可能：
+#FRY       significant
+#CAMERA    not significant
+
+#這並不矛盾。
+
+#因為 FRY 說：「這群 genes 有變。」
+
+#而 CAMERA 的要求更像：「這群 genes 不只要變，而且要比其他 genes 更突出。」
+```
+
+## go fry
+
+此段使用 `msigdbr` 取得 GO gene sets；來源文件註解宣稱某 GO ID 無匹配基因，但未經實際執行驗證。
+```{r go_fry}
+# ============================================================
+#to test for particular gene expression signatures or particular pathways
+# QuickGO -> mouse genes -> FRY -> barcodeplot
+# ============================================================
+
+library(edgeR)
+library(msigdbr)
+
+# 1. 載入小鼠的所有 C5 (Gene Ontology) 基因集到本地
+m_t2g <- msigdbr(species = "Mus musculus", category = "C5")
+
+# ---------------------------------
+# 2. 定義你要查詢的 GO ID
+cyt.go <- c(
+  "GO:0032465",
+  "GO:0000281",
+  "GO:0000920"
+)
+
+# 3. 從本地資料庫直接萃取基因符號
+cyt.go.symbols <- lapply(
+  cyt.go,
+  function(goid) {
+    unique(m_t2g$gene_symbol[m_t2g$gs_exact_source == goid])
+  }
+)
+
+names(cyt.go.symbols) <- cyt.go
+
+# 4. Match GO genes to genes in our RNA-seq dataset
+
+cyt.go.index <- lapply(
+  cyt.go.symbols,
+  function(g) {
+    which(y$genes$Symbol %in% g)
+  }
+)
+
+names(cyt.go.index) <- cyt.go
+
+
+# ------------------------------------------------------------
+# 5. Check number of matched genes
+# ------------------------------------------------------------
+
+cat("Number of genes matched to each GO term:\n")
+
+print(
+  sapply(cyt.go.index, length)
+)
+
+
+# ------------------------------------------------------------
+# 6. Remove GO terms with zero matched genes
+#    In your current data GO:0000920 has 0 genes
+# ------------------------------------------------------------
+
+cyt.go.index <- cyt.go.index[
+  sapply(cyt.go.index, length) > 0
+]
+
+cat("\nGO terms retained for FRY:\n")
+
+print(
+  sapply(cyt.go.index, length)
+)
+
+
+# ------------------------------------------------------------
+# 7. Define contrast
+#    Basal virgin vs Basal lactating
+# ------------------------------------------------------------
+
+B.VvsL <- makeContrasts(
+  B.virgin - B.lactating,
+  levels = design
+)
+
+
+# ------------------------------------------------------------
+# 8. Run FRY
+# ------------------------------------------------------------
+
+fry.result <- fry(
+  y,
+  index = cyt.go.index,
+  design = design,
+  contrast = B.VvsL
+)
+
+cat("\nFRY results:\n")
+
+print(fry.result)
+
+
+# ------------------------------------------------------------
+# 9. Differential expression test for the same contrast
+# ------------------------------------------------------------
+
+res <- glmQLFTest(
+  fit,
+  contrast = B.VvsL
+)
+
+
+# ------------------------------------------------------------
+# 10. Barcode plot for GO:0032465
+# ------------------------------------------------------------
+
+barcodeplot(
+  res$table$logFC,
+  index = cyt.go.index[["GO:0032465"]],
+  labels = c("B.virgin", "B.lactating"),
+  main = "GO:0032465"
+)
+#########  GSEA#####################################################
+library(fgsea)
+library(msigdbr)
+
+# 1. 取得小鼠 GO:BP 的本地基因集
+m_df <- msigdbr(species = "Mus musculus", category = "C5", subcollection = "GO:BP") # msigdbr 新版 subcollection 名稱
+pathways <- split(m_df$gene_symbol, m_df$gs_name)
+
+# 2. 準備排序好的基因列表（例如用 t 統計量或 logFC 降冪排序）
+# 假設 res 是 glmQLFTest 的結果表格
+
+res <- glmQLFTest(
+  fit,
+  contrast = B.VvsL
+)
+
+gene_list <- res$table$logFC
+
+res$table$Symbol <- fit$genes$Symbol
+names(gene_list) <- res$table$Symbol
+gene_list <- gene_list[!is.na(names(gene_list)) & nzchar(names(gene_list)) & is.finite(gene_list)]
+gene_list <- gene_list[!duplicated(names(gene_list))] # fgsea 要求唯一基因名稱
+gene_list <- sort(gene_list, decreasing = TRUE)
+
+# 3. 執行 fgsea
+fgseaRes <- fgsea(pathways = pathways, stats = gene_list, minSize = 15, maxSize = 500)
+fgseaRes <- fgseaRes[order(fgseaRes$pval), ]
+
+# 4. 排序並檢視前 15 名
+head(fgseaRes[order(fgseaRes$pval), ], 15)
+
+```
+
+## GSEA 單一路徑富集圖
+
+```{r gsea-enrichment-plot, fig.width=8, fig.height=6}
+#繪製單一通路的富集圖
+library(fgsea)
+library(ggplot2)
+
+# 假設你要看排名前幾名的某個通路 ID
+top_pathway_id <- fgseaRes$pathway[order(fgseaRes$pval)][1] # 對應最小 p 值的 pathway 
+
+# 畫出該通路的富集分數曲線圖
+plotEnrichment(
+  pathway = pathways[[top_pathway_id]], 
+  stats   = gene_list
+) + ggplot2::labs(title = top_pathway_id)
+
+
+```
+
+## GSEA 多路徑表格圖
+
+```{r gsea-table-plot, fig.width=8, fig.height=6}
+#繪製多個通路的總結表格圖
+# 挑選出前 10 個最顯著的通路名稱
+topPaths <- head(fgseaRes$pathway[order(fgseaRes$pval)], 10)
+
+# 繪製總結表格與走勢圖
+plotGseaTable(
+  pathways = pathways[topPaths], 
+  stats    = gene_list, 
+  fgseaRes = fgseaRes, 
+  gseaParam = 1
+)
+
+
+```
+
+## GSEA 氣泡圖
+
+```{r gsea-bubble-plot, fig.width=8, fig.height=6}
+library(ggplot2)
+library(dplyr)
+
+# 1. 挑選顯著且排名前 15 的通路（可依需求改用 padj < 0.05 篩選）
+plot_df <- fgseaRes %>%
+  dplyr::filter(!is.na(padj)) %>%
+  dplyr::arrange(padj, desc(abs(NES))) %>%
+  dplyr::slice_head(n = 15) %>%
+  dplyr::mutate(
+    # 計算 leading edge 基因數作為氣泡大小
+    leading_edge_n = lengths(leadingEdge),
+    # 避免 padj 極小或為 0 導致 -log10(padj) 變成 Inf
+    neg_log10_padj = -log10(pmax(padj, .Machine$double.xmin)),
+    # 美化通路名稱：移除 GOBP_ 前綴並將底線改為空白
+    pathway_clean = gsub("^GOBP_", "", pathway),
+    pathway_clean = gsub("_", " ", pathway_clean),
+    # 依 NES 排序 y 軸，讓正負富集一目了然
+    pathway_clean = reorder(pathway_clean, NES)
+  )
+
+# 2. 繪製 Bubble Plot
+ggplot(plot_df, aes(x = NES, y = pathway_clean)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  geom_point(
+    aes(size = leading_edge_n, color = neg_log10_padj),
+    alpha = 0.85
+  ) +
+  scale_color_gradient(
+    low = "#4575B4",
+    high = "#D73027",
+    name = expression(-log[10](padj))
+  ) +
+  scale_size_continuous(
+    name = "Leading Edge Genes",
+    range = c(3, 10)
+  ) +
+  labs(
+    title = "fgsea Bubble Plot (GO:BP)",
+    x = "Normalized Enrichment Score (NES)",
+    y = NULL
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.y = element_text(size = 10)
+  )
+```
+
+# 自動摘要表格與資料檢查
+
+以下摘要只在 Knit 時依真實資料計算，不提供預先填入的統計數字。
+```{r summary-tables}
+knitr::kable(as.data.frame(table(group)), caption="各組樣本數")
+knitr::kable(data.frame(metric=c("genes_after_filter", "samples", "DE_genes_at_FDR_0.05"),
+ value=c(nrow(y), ncol(y), sum(decideTests(glmQLFTest(fit, contrast=B.LvsP)) != 0))),
+ caption="資料與差異表現摘要（Basal lactating vs pregnant）")
+```
+
+# 重要問題、相容性與未驗證項目
+
+| 項目 | 檢查結果 / 處理方式 |
+|---|---|
+| R 執行 | 此環境未安裝 Rscript，**未能實際 Knit 或驗證圖表**。 |
+| 資料缺漏 | `targets.txt` 未隨 Word 提供；GEO 計數資料須下載，並確認欄位與樣本順序一致。 |
+| 研究目的不一致 | Word 說 Control/Treatment 與長條圖，但原始程式實際比較 Basal/Luminal 與生理狀態；未捏造長條圖。 |
+| 舊版 gene sets | `mouse_c2_v5p1.rdata` 的 HTTP 連結可能無法取得；CAMERA/FRY/barcodeplot 依賴該物件。 |
+| AnnotationHub | `tail(names(mm_query),1)` 不保證最新註解；需要核對物件版本與 keytype。 |
+| barcodeplot 語法 | 原碼 `alpha=1,)` 多一個逗號，已改為 `alpha=1)`，不改變參數值。 |
+| fgsea 排名 | 原碼圖表未必按 p 值排序；補上排序以符合「最顯著」文字要求。 |
+| 基因名稱 | fgsea 的 `stats` 必須是具名且無重複名稱的有限數值；增加最小清理，可能影響輸入基因數。 |
+| GO:BP 版本 | `msigdbr` 的 `subcollection` 名稱可能隨版本不同，已改用 `GO:BP`；仍需實際版本驗證。 |
+| 套件安裝 | 請先執行上述安裝指令，Knit 會明確停止並顯示缺少的套件。 |
+| 原始 Word 表格 | 檔案內沒有 Word 表格；已將分析流程整理成清單，並加入由真實資料計算的摘要表。 |
+
+# 重現方式
+
+在 RStudio 開啟此 `.Rmd`，將 `targets.txt` 放在同一資料夾，安裝套件後點選 **Knit**；或執行：
+```r
+rmarkdown::render("Word_to_RMarkdown_Practice_GitHub.Rmd", output_format="github_document")
+```
+完成後預期產生同名 `.md` 與圖片資料夾，適合與資料來源說明、程式碼一併提交 GitHub。
